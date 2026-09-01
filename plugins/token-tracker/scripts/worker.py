@@ -9,6 +9,9 @@ session restarts. Identified by a PID file at ~/.claude/token-tracker/worker.pid
 Usage:
     python3 worker.py              # foreground (for debugging)
     python3 worker.py --daemon     # detached background process
+    TOKEN_TRACKER_PORT=47799 python3 worker.py --dev
+                                   # second instance on another port; same DB,
+                                   # does not touch the PID or dashboard_port files
 """
 from __future__ import annotations
 
@@ -16,6 +19,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import sqlite3
@@ -68,47 +72,166 @@ WORKER_VERSION = _read_plugin_version()
 # Model pricing (per million tokens)
 # ---------------------------------------------------------------------------
 
-# Builtin defaults — updated with each plugin release
-_BUILTIN_PRICING = {
-    "opus": {"input": 15.0, "output": 75.0, "cache_read": 1.50, "cache_creation": 18.75},
-    "sonnet": {"input": 3.0, "output": 15.0, "cache_read": 0.30, "cache_creation": 3.75},
-    "haiku": {"input": 0.80, "output": 4.0, "cache_read": 0.08, "cache_creation": 1.0},
+# Pricing table shape:
+#   {"models":   {"claude-opus-4-8": {input, output, cache_read, cache_creation}, ...},
+#    "families": {"opus": {...}, "sonnet": {...}, ...}}
+# "models" keys are canonical IDs (see normalize_model); the longest key that is
+# a segment-prefix of the event's model wins. "families" catch versions we have
+# no explicit row for. Shipped with the plugin in pricing.json; a user override
+# at ~/.claude/token-tracker/pricing.json is merged on top per key.
+
+BUILTIN_PRICING_FILE = PLUGIN_ROOT / "pricing.json"
+PRICING_FILE = DATA_DIR / "pricing.json"
+
+# Minimal safety net if the shipped pricing.json is missing or unreadable.
+_FALLBACK_PRICING = {
+    "models": {},
+    "families": {
+        "fable": {"input": 10.0, "output": 50.0, "cache_read": 0.25, "cache_creation": 12.50},
+        "mythos": {"input": 10.0, "output": 50.0, "cache_read": 1.00, "cache_creation": 12.50},
+        "opus": {"input": 5.0, "output": 25.0, "cache_read": 0.50, "cache_creation": 6.25},
+        "sonnet": {"input": 2.0, "output": 10.0, "cache_read": 0.20, "cache_creation": 2.50},
+        "haiku": {"input": 1.0, "output": 5.0, "cache_read": 0.10, "cache_creation": 1.25},
+    },
 }
 
-PRICING_FILE = DATA_DIR / "pricing.json"
+# Family display order for charts/legends (newest tier first).
+FAMILY_ORDER = ("fable", "mythos", "opus", "sonnet", "haiku", "other", "unknown")
+_CLAUDE_FAMILIES = ("fable", "mythos", "opus", "sonnet", "haiku")
+
+_PRICE_KEYS = ("input", "output", "cache_read", "cache_creation")
+
+
+def _is_price_row(v):
+    return isinstance(v, dict) and all(k in v for k in _PRICE_KEYS)
+
+
+def _coerce_pricing_shape(data):
+    """Accept either the new {models, families} shape or the legacy flat
+    {"opus": {...}, "sonnet": {...}} shape and return the new shape."""
+    if not isinstance(data, dict):
+        return {"models": {}, "families": {}}
+    data = {k: v for k, v in data.items() if not str(k).startswith("_")}
+    if "models" in data or "families" in data:
+        return {
+            "models": {k: v for k, v in (data.get("models") or {}).items() if _is_price_row(v)},
+            "families": {k: v for k, v in (data.get("families") or {}).items() if _is_price_row(v)},
+        }
+    # Legacy: top-level keys are family names
+    return {"models": {}, "families": {k: v for k, v in data.items() if _is_price_row(v)}}
+
+
+def merge_pricing(base, override):
+    """Merge an override table onto a base table, per model/family key."""
+    base = _coerce_pricing_shape(base)
+    override = _coerce_pricing_shape(override)
+    return {
+        "models": {**base["models"], **override["models"]},
+        "families": {**base["families"], **override["families"]},
+    }
+
+
+def _load_builtin_pricing():
+    try:
+        return _coerce_pricing_shape(json.loads(BUILTIN_PRICING_FILE.read_text(encoding="utf-8")))
+    except (json.JSONDecodeError, OSError) as e:
+        log.warning("Could not read shipped pricing.json (%s); using fallback table", e)
+        return _FALLBACK_PRICING
+
+
+_BUILTIN_PRICING = _load_builtin_pricing()
 
 
 def _load_pricing():
-    """Load pricing: local override > builtin fallback.
+    """Load pricing: shipped table, with the local override merged on top.
 
     Local override: ~/.claude/token-tracker/pricing.json
     """
     if PRICING_FILE.exists():
         try:
             data = json.loads(PRICING_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and any(k in data for k in ("opus", "sonnet", "haiku")):
-                log.info("Using local pricing override from %s", PRICING_FILE)
-                return data
+            merged = merge_pricing(_BUILTIN_PRICING, data)
+            log.info("Merged local pricing override from %s", PRICING_FILE)
+            return merged
         except (json.JSONDecodeError, OSError) as e:
             log.warning("Bad local pricing file, ignoring: %s", e)
-
     return _BUILTIN_PRICING
 
 
-# Loaded once at startup, refreshed on next startup after cache expires
+# Loaded once at startup
 MODEL_PRICING = _load_pricing()
-DEFAULT_PRICING = MODEL_PRICING.get("sonnet", _BUILTIN_PRICING["sonnet"])
+DEFAULT_PRICING = MODEL_PRICING["families"].get("sonnet", _FALLBACK_PRICING["families"]["sonnet"])
 
 
-def _classify_model(model_str):
-    """Normalize a model string like 'claude-opus-4-6' to 'opus'."""
+_PROVIDER_PREFIX_RE = re.compile(r"^(?:[a-z]{2}(?:-[a-z0-9]+)*\.)?anthropic\.")
+_BEDROCK_SUFFIX_RE = re.compile(r"-v\d+:\d+$")
+_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+
+
+def normalize_model(model_str):
+    """Reduce a raw model string to a canonical ID.
+
+    'us.anthropic.claude-opus-4-6-v1:0' -> 'claude-opus-4-6'
+    'claude-haiku-4-5-20251001'          -> 'claude-haiku-4-5'
+    'claude-opus-4-5@20251101'           -> 'claude-opus-4-5'
+    'claude-sonnet-4-6[1m]'              -> 'claude-sonnet-4-6'
+    """
     if not model_str:
-        return "unknown"
-    m = model_str.lower()
-    for family in ("opus", "sonnet", "haiku"):
-        if family in m:
-            return family
-    return "unknown"
+        return ""
+    m = str(model_str).strip().lower()
+    m = _PROVIDER_PREFIX_RE.sub("", m)
+    m = _BEDROCK_SUFFIX_RE.sub("", m)
+    m = m.replace("[1m]", "")
+    m = m.replace("@", "-")
+    m = _DATE_SUFFIX_RE.sub("", m)
+    return m
+
+
+def model_info(model_str):
+    """Describe a model string for grouping and display.
+
+    Returns {"key", "family", "label", "version"} where key is the canonical
+    ID used for grouping, family is one of FAMILY_ORDER, label is a short
+    human name like 'Opus 4.8', and version is a list of ints for sorting.
+    """
+    key = normalize_model(model_str)
+    if not key:
+        return {"key": "unknown", "family": "unknown", "label": "Unknown", "version": []}
+
+    family = next((f for f in _CLAUDE_FAMILIES if f in key), None)
+    if family is None:
+        return {"key": key, "family": "other", "label": str(model_str).strip(), "version": []}
+
+    version = [int(t) for t in key.split("-") if t.isdigit()]
+    label = family.capitalize()
+    if version:
+        label += " " + ".".join(str(v) for v in version)
+    return {"key": key, "family": family, "label": label, "version": version}
+
+
+def model_sort_key(key):
+    """Sort canonical model keys by family tier, then version ascending."""
+    info = model_info(key)
+    fam_idx = FAMILY_ORDER.index(info["family"]) if info["family"] in FAMILY_ORDER else len(FAMILY_ORDER)
+    return (fam_idx, info["version"], info["key"])
+
+
+def pricing_for_model(model_str, table=None):
+    """Find the price row for a model: exact/prefix version match, then family, then default."""
+    table = table or MODEL_PRICING
+    info = model_info(model_str)
+    key = info["key"]
+    best = None
+    for k in table.get("models", {}):
+        if key == k or key.startswith(k + "-"):
+            if best is None or len(k) > len(best):
+                best = k
+    if best is not None:
+        return table["models"][best]
+    fam = table.get("families", {}).get(info["family"])
+    if fam is not None:
+        return fam
+    return DEFAULT_PRICING
 
 
 def _cost_for_row(row, pricing):
@@ -323,7 +446,7 @@ def query_summary(period="all"):
             GROUP BY model
         """, params).fetchall()
         cost = sum(
-            _cost_for_row(dict(mr), MODEL_PRICING.get(_classify_model(mr["model"]), DEFAULT_PRICING))
+            _cost_for_row(dict(mr), pricing_for_model(mr["model"]))
             for mr in model_rows
         )
         return {
@@ -377,24 +500,37 @@ def query_cost_breakdown(period="all"):
             GROUP BY model
         """, params).fetchall()
 
-        by_model = []
+        # Group raw model strings by canonical version key so that e.g.
+        # 'claude-haiku-4-5' and 'claude-haiku-4-5-20251001' fold together.
+        grouped = {}
         total_cost = 0.0
         for r in rows:
             rd = dict(r)
-            family = _classify_model(rd["model"])
-            pricing = MODEL_PRICING.get(family, DEFAULT_PRICING)
-            cost = _cost_for_row(rd, pricing)
+            info = model_info(rd["model"])
+            cost = _cost_for_row(rd, pricing_for_model(rd["model"]))
             total_cost += cost
-            by_model.append({
-                "model": family,
-                "raw_model": rd["model"] or "unknown",
-                "input_tokens": rd["input_tokens"],
-                "output_tokens": rd["output_tokens"],
-                "cache_read_tokens": rd["cache_read"],
-                "cache_creation_tokens": rd["cache_creation"],
-                "total_tokens": rd["total_tokens"],
-                "cost_usd": round(cost, 4),
+            g = grouped.setdefault(info["key"], {
+                "model": info["key"],
+                "family": info["family"],
+                "label": info["label"],
+                "raw_models": [],
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cache_creation_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
             })
+            g["raw_models"].append(rd["model"] or "unknown")
+            g["input_tokens"] += rd["input_tokens"]
+            g["output_tokens"] += rd["output_tokens"]
+            g["cache_read_tokens"] += rd["cache_read"]
+            g["cache_creation_tokens"] += rd["cache_creation"]
+            g["total_tokens"] += rd["total_tokens"]
+            g["cost_usd"] += cost
+        by_model = list(grouped.values())
+        for g in by_model:
+            g["cost_usd"] = round(g["cost_usd"], 4)
         by_model.sort(key=lambda x: x["cost_usd"], reverse=True)
         return {
             "period": period,
@@ -423,18 +559,19 @@ def query_model_timeseries(period="all", bucket="auto"):
             ORDER BY bucket
         """, params).fetchall()
 
-        # Pivot: {bucket: {model: tokens}}
-        models_set = set()
+        # Pivot: {bucket: {model_key: tokens}}, keyed by canonical model version
+        infos = {}
         buckets = {}
         for r in rows:
             b = r["bucket"]
-            family = _classify_model(r["model"])
-            models_set.add(family)
+            info = model_info(r["model"])
+            key = info["key"]
+            infos.setdefault(key, {"family": info["family"], "label": info["label"], "version": info["version"]})
             if b not in buckets:
                 buckets[b] = {}
-            buckets[b][family] = buckets[b].get(family, 0) + (r["total_tokens"] or 0)
+            buckets[b][key] = buckets[b].get(key, 0) + (r["total_tokens"] or 0)
 
-        models = sorted(models_set)
+        models = sorted(infos.keys(), key=model_sort_key)
         data = []
         for b in sorted(buckets.keys()):
             entry = {"bucket": b}
@@ -442,7 +579,8 @@ def query_model_timeseries(period="all", bucket="auto"):
                 entry[m] = buckets[b].get(m, 0)
             data.append(entry)
 
-        return {"period": period, "bucket_size": bucket, "models": models, "data": data}
+        return {"period": period, "bucket_size": bucket, "models": models,
+                "model_info": infos, "data": data}
 
 
 # ---------------------------------------------------------------------------
@@ -591,7 +729,7 @@ def start_http_server(port):
             cost_by_type = {"input": 0.0, "output": 0.0, "cache_read": 0.0, "cache_creation": 0.0}
             for mr in model_rows:
                 mrd = dict(mr)
-                pricing = MODEL_PRICING.get(_classify_model(mrd["model"]), DEFAULT_PRICING)
+                pricing = pricing_for_model(mrd["model"])
                 cost_by_type["input"] += (mrd["input_tokens"] or 0) / 1e6 * pricing["input"]
                 cost_by_type["output"] += (mrd["output_tokens"] or 0) / 1e6 * pricing["output"]
                 cost_by_type["cache_read"] += (mrd["cache_read_tokens"] or 0) / 1e6 * pricing["cache_read"]
@@ -640,9 +778,17 @@ def start_http_server(port):
 # ---------------------------------------------------------------------------
 
 def main():
-    log.info("Worker starting (PID %d)...", os.getpid())
+    # --dev: run a second, throwaway instance against the same data directory
+    # without touching the PID file or the dashboard_port file the MCP server
+    # and Stop hook rely on. Pair with TOKEN_TRACKER_PORT to pick a free port.
+    dev_mode = "--dev" in sys.argv[1:]
+    if dev_mode:
+        logging.getLogger().addHandler(logging.StreamHandler(sys.stderr))
 
-    _acquire_pidfile()
+    log.info("Worker starting (PID %d)%s...", os.getpid(), " in dev mode" if dev_mode else "")
+
+    if not dev_mode:
+        _acquire_pidfile()
     init_db()
 
     port = DEFAULT_PORT
@@ -656,13 +802,15 @@ def main():
         log.error("Port %d is already in use (but no live PID found) — exiting", port)
         sys.exit(1)
 
-    PORT_FILE.write_text(str(port))
+    if not dev_mode:
+        PORT_FILE.write_text(str(port))
     log.info("Dashboard + ingest available at http://localhost:%d", port)
 
     # Handle graceful shutdown
     def _shutdown(signum, frame):
         log.info("Received signal %d, shutting down", signum)
-        _release_pidfile()
+        if not dev_mode:
+            _release_pidfile()
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _shutdown)
